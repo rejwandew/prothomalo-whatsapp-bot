@@ -164,6 +164,24 @@ function logSentArticle(headline) {
     fs.appendFileSync(LOG_FILE, `${header}| ${bdTime} | ${headline.replace(/\|/g, '-')} |\n`);
 }
 
+async function sendWithSessionRetry(sock, primaryJid, fallbackJid, payload) {
+    const candidates = fallbackJid && fallbackJid !== primaryJid ? [primaryJid, fallbackJid] : [primaryJid];
+    let lastErr;
+    for (const jid of candidates) {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                await sock.sendMessage(jid, payload);
+                return jid;
+            } catch (err) {
+                lastErr = err;
+                console.warn(`⚠️ sendMessage failed on ${jid} (attempt ${attempt}/2):`, err?.message || err);
+                if (attempt < 2) await delay(4000);
+            }
+        }
+    }
+    throw lastErr;
+}
+
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
     let version;
@@ -232,14 +250,20 @@ async function startBot() {
             console.log('✅ Connected to WhatsApp!');
 
             try {
-                await delay(3000);
+                await delay(5000);
 
-                const [result] = await sock.onWhatsApp(RECEIVER_NUMBER);
-                if (!result || !result.exists) {
-                    console.error(`❌ Number ${RECEIVER_NUMBER} not on WhatsApp!`);
-                    process.exit(1);
+                const fallbackJid = `${RECEIVER_NUMBER}@s.whatsapp.net`;
+                let targetJid = fallbackJid;
+                try {
+                    const [result] = await sock.onWhatsApp(RECEIVER_NUMBER);
+                    if (!result || !result.exists) {
+                        console.error(`❌ Number ${RECEIVER_NUMBER} not on WhatsApp!`);
+                        process.exit(1);
+                    }
+                    targetJid = result.jid || fallbackJid;
+                } catch (lookupErr) {
+                    console.warn('⚠️ onWhatsApp lookup failed, falling back to JID:', lookupErr?.message || lookupErr);
                 }
-                const targetJid = result.jid;
 
                 let sentCache = [];
                 if (fs.existsSync(CACHE_FILE)) {
@@ -264,12 +288,8 @@ async function startBot() {
                     if (!sentCache.includes(articleId)) {
                         const snippet = extractRssText(item);
                         newItems.push({ id: articleId, title: item.title.trim(), snippet });
-                        sentCache.push(articleId);
                     }
                 }
-
-                if (sentCache.length > 200) sentCache = sentCache.slice(-200);
-                fs.writeFileSync(CACHE_FILE, JSON.stringify(sentCache, null, 2));
 
                 // Solution C: Cap at max 3 articles per run
                 const itemsToProcess = isFirstRun && newItems.length > 0
@@ -280,9 +300,10 @@ async function startBot() {
                     console.log(`🆕 Sending ${itemsToProcess.length} new article(s)...`);
                     for (const article of itemsToProcess) {
                         const summary = await summarizeWithGemini(article.title, article.snippet);
-                        await sock.sendMessage(targetJid, {
+                        await sendWithSessionRetry(sock, targetJid, fallbackJid, {
                             text: `*${article.title}*\n\n${summary}`
                         });
+                        if (!sentCache.includes(article.id)) sentCache.push(article.id);
                         logSentArticle(article.title);
                         console.log('🚀 Sent:', article.title);
                         await delay(3500);
@@ -291,7 +312,7 @@ async function startBot() {
                     const topItem = feed.items[0];
                     const snippet = extractRssText(topItem);
                     const summary = await summarizeWithGemini(topItem.title.trim(), snippet);
-                    await sock.sendMessage(targetJid, {
+                    await sendWithSessionRetry(sock, targetJid, fallbackJid, {
                         text: `*${topItem.title.trim()}*\n\n${summary}`
                     });
                     logSentArticle(topItem.title.trim());
@@ -299,6 +320,9 @@ async function startBot() {
                 } else {
                     console.log('📭 No new news since last check.');
                 }
+
+                if (sentCache.length > 200) sentCache = sentCache.slice(-200);
+                fs.writeFileSync(CACHE_FILE, JSON.stringify(sentCache, null, 2));
 
             } catch (err) {
                 console.error('Error in news pipeline:', err);
