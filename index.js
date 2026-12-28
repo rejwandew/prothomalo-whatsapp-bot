@@ -1,7 +1,15 @@
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers, delay } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers, delay, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import Parser from 'rss-parser';
 import fs from 'fs';
 import pino from 'pino';
+
+// Silence noisy Baileys libsignal "Bad MAC" / "Failed to decrypt" logs on incoming messages
+const origConsoleError = console.error;
+console.error = (...args) => {
+    const firstArg = String(args[0] || '');
+    if (firstArg.includes('Bad MAC') || firstArg.includes('Failed to decrypt') || firstArg.includes('Session error:')) return;
+    origConsoleError(...args);
+};
 
 // Master safety timer: Forces clean exit at 2.5 minutes so GitHub actions always commits cache
 setTimeout(() => {
@@ -23,6 +31,7 @@ const parser = new Parser({
 const CACHE_FILE = 'sent_cache.json';
 const LOG_FILE = 'SENT_LOG.md';
 let isJobDone = false;
+let reconnectAttempts = 0;
 
 // Instant RSS text extraction (Solution A)
 function extractRssText(item) {
@@ -146,9 +155,6 @@ ${fullText}`;
     return `${fallbackText}\n\n_⚠️ Fallback: Raw RSS Text_`;
 }
 
-
-
-
 // Record sent articles into SENT_LOG.md
 function logSentArticle(headline) {
     const bdTime = new Date().toLocaleString('en-GB', { timeZone: 'Asia/Dhaka' });
@@ -160,8 +166,16 @@ function logSentArticle(headline) {
 
 async function startBot() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    let version;
+    try {
+        const latest = await fetchLatestBaileysVersion();
+        version = latest.version;
+    } catch (err) {
+        console.warn('⚠️ Could not fetch latest Baileys version, using default:', err.message);
+    }
 
     const sock = makeWASocket({
+        ...(version ? { version } : {}),
         auth: state,
         printQRInTerminal: false,
         logger: pino({ level: 'silent' }),
@@ -193,11 +207,19 @@ async function startBot() {
         if (connection === 'close') {
             if (isJobDone) return;
             const statusCode = lastDisconnect?.error?.output?.statusCode;
-            if (statusCode !== DisconnectReason.loggedOut) {
-                console.log('Reconnecting socket...');
+            const errorMsg = lastDisconnect?.error?.message || 'Unknown error';
+            console.log(`⚠️ Connection closed. Status: ${statusCode}, Reason: ${errorMsg}`);
+
+            if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                console.log('❌ Session logged out / invalid (401). Please re-pair WhatsApp.');
+                process.exit(1);
+            } else if (reconnectAttempts < 5) {
+                reconnectAttempts++;
+                console.log(`Reconnecting socket (attempt ${reconnectAttempts}/5)...`);
+                await delay(3000);
                 startBot();
             } else {
-                console.log('Session logged out.');
+                console.log('❌ Max reconnect attempts reached.');
                 process.exit(1);
             }
         }
@@ -205,6 +227,7 @@ async function startBot() {
         if (connection === 'open') {
             if (isJobDone) return;
             isJobDone = true;
+            reconnectAttempts = 0;
 
             console.log('✅ Connected to WhatsApp!');
 
@@ -249,8 +272,8 @@ async function startBot() {
                 fs.writeFileSync(CACHE_FILE, JSON.stringify(sentCache, null, 2));
 
                 // Solution C: Cap at max 3 articles per run
-                const itemsToProcess = isFirstRun && newItems.length > 0 
-                    ? [newItems[newItems.length - 1]] 
+                const itemsToProcess = isFirstRun && newItems.length > 0
+                    ? [newItems[newItems.length - 1]]
                     : newItems.slice(-3);
 
                 if (itemsToProcess.length > 0) {
